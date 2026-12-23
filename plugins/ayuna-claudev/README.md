@@ -17,10 +17,11 @@ The plugin is off until you enable it for a project. Where it is not enabled it 
 command, hooks or protocol.
 
 ```
-claude plugin marketplace add <path-or-repo>
+claude plugin marketplace add ayunaoss/ayuna-claudio
 ```
 
-Run the commands below from the project's root folder, and always pass `--scope`.
+Run `enable` and `disable` from the project's root folder, and always with `--scope`. After installing, Claude
+Code suggests an `enable` command without a scope: that one turns the plugin on in every project.
 
 ### Global, enabled per project (recommended)
 
@@ -54,7 +55,7 @@ Turn it off with the `disable` command above.
 | `project` | `.claude/settings.json` (commit it) | you and teammates | **not** enabled | enabled, once committed |
 
 Teammates need the marketplace added; if the plugin then does not load, they also run the `install` command
-with `--scope project`. `--scope user` on `enable` would turn it on in every project.
+with `--scope project`.
 
 To try it without installing: `claude --plugin-dir plugins/ayuna-claudev`.
 

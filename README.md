@@ -7,10 +7,12 @@ A marketplace of Ayuna plugins for Claude Code.
 | [ayuna-claudev](plugins/ayuna-claudev/README.md) | Routes work to subagents on suitably priced models |
 
 ```
-claude plugin marketplace add <path-or-repo>
+claude plugin marketplace add ayunaoss/ayuna-claudio
 claude plugin install ayuna-claudev@ayuna-claudio
 claude plugin enable ayuna-claudev@ayuna-claudio --scope local   # run in each project that should use it
 ```
+
+Keep the `--scope`: without it, `enable` turns the plugin on in every project.
 
 Each plugin has its own folder under `plugins/`, with its own version, changelog and tests, and an entry in
 `.claude-plugin/marketplace.json`. MIT licensed.
