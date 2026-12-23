@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
             "timeout": 5
           }
         ]
@@ -20,7 +20,7 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
             "timeout": 5
           }
         ]

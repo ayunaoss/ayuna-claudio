@@ -8,7 +8,7 @@ broad searches there.
 ## Requirements
 
 - Claude Code 2.1.339 or later.
-- `python3` 3.8 or later on PATH. Tested on 3.12 and 3.13; 3.8 is the declared minimum, checked for syntax only.
+- `python3` 3.10 or later on PATH. Tested on 3.12 and 3.13; 3.10 is the declared minimum, checked for syntax only.
 - Linux (tested). macOS and WSL should work but have not been tested. Native Windows is not supported.
 
 ## Install
@@ -26,11 +26,18 @@ Code suggests an `enable` command without a scope: that one turns the plugin on 
 ### Global, enabled per project (recommended)
 
 ```
-claude plugin install ayuna-claudev@ayuna-claudio                  # once; stays off
+cd ~ && claude plugin install ayuna-claudev@ayuna-claudio          # once; stays off
 claude plugin enable ayuna-claudev@ayuna-claudio --scope local     # in each project; or --scope project
 ```
 
-Turn it off again in a project (use the scope you enabled it with):
+Install from a folder where the plugin is not already enabled, such as your home folder. Run inside a project
+that enables it, Claude Code's global install turns it on in every project. To undo that:
+
+```
+claude plugin disable ayuna-claudev@ayuna-claudio --scope user
+```
+
+Turn it off again in one project (use the scope you enabled it with):
 
 ```
 claude plugin disable ayuna-claudev@ayuna-claudio --scope local
@@ -57,7 +64,19 @@ Turn it off with the `disable` command above.
 Teammates need the marketplace added; if the plugin then does not load, they also run the `install` command
 with `--scope project`.
 
-To try it without installing: `claude --plugin-dir plugins/ayuna-claudev`.
+### Uninstall
+
+Once a project has used the plugin, Claude Code also keeps an installation record for that project, and
+removing only the global one leaves the plugin running there. In each project that uses it, then once globally:
+
+```
+claude plugin uninstall ayuna-claudev@ayuna-claudio --scope local     # or project
+claude plugin uninstall ayuna-claudev@ayuna-claudio --scope user
+```
+
+Removing the last installation also deletes the saved settings.
+
+To try the plugin without installing: `claude --plugin-dir plugins/ayuna-claudev`.
 
 ## Tiers and modes
 
@@ -68,12 +87,12 @@ Model / effort per mode:
 | `ayuna-claudev:fast-scout` | exploration, callers, summaries, logs | haiku / low | haiku / low | sonnet / low |
 | `ayuna-claudev:medium-builder` | scoped features, refactors, tests, bug fixes | sonnet / medium | haiku / high | opus / medium |
 | `ayuna-claudev:heavy-architect` | design, hard debugging, security, migrations | opus / high | sonnet / high | opus / xhigh |
-| built-in `Explore` | | haiku | haiku | unchanged |
 
 A `model` set explicitly on an Agent call is never overridden (nor is its effort), and neither is an explicit `effort`.
-The models also apply to Agent calls made by subagents.
+The models also apply to Agent calls made by subagents. Other agents, including `Explore`, are never changed; the
+protocol only asks for haiku when the built-in `Explore` is used in normal or budget mode.
 
-In auto permission mode, an Agent call whose input the hook changed is refused once ("a hook changed this
+In budget and quality mode under auto permission mode, an Agent call whose input the hook changed is refused once ("a hook changed this
 call's input after auto mode reviewed it"); Claude then retries with `model` and `effort` set, which succeeds.
 The budget and quality protocol asks for both up front to avoid the extra round.
 
@@ -89,7 +108,8 @@ Delegated agents have only the tools listed in their definition, so no MCP tools
 - `off`: no rewrites or denials; a resumed or compacted session is told to ignore the earlier protocol.
 
 Subagents are not restricted. Sessions started with `--agent` are not enforced and get no protocol, because
-you chose that agent. For the edit check, "project" means the directory Claude Code was launched in.
+you chose that agent. For the edit check, "project" means the directory Claude Code was launched in
+and the session's current directory.
 
 If you turn on `enforced`, override it with `advisory` for headless runs and for sessions where the Agent tool
 is disabled or denied. It also stops other plugins and skills from editing project files on the main thread.
@@ -100,14 +120,13 @@ is disabled or denied. It also stops other plugins and skills from editing proje
 /ayuna-claudev:routing [normal|budget|quality] [advisory|enforced|off]
 ```
 
-With no argument or `status` it shows the current settings and which project they belong to. Only you can run
-it; the model cannot.
+Give at most one mode and one enforcement level; contradictory words change nothing. With no argument, or
+`status` alone, it shows the current settings and which project they belong to. The model cannot invoke it.
 
 Settings are per project, stored in the plugin's data directory (not in your repository). A repository's
-subfolders and worktrees share one setting; a submodule has its own; outside git it is the launch folder. A
+subfolders and worktrees (bare layouts included) share one setting; a submodule has its own; outside git it is the launch folder. A
 repository at or above your home folder counts only when you launch in it. A
-change affects other open sessions of the same project immediately, without telling them. Uninstalling the
-plugin's last installation deletes the settings.
+change affects other open sessions of the same project immediately, without telling them.
 
 ### Environment overrides
 
@@ -133,6 +152,8 @@ The hook is a guardrail, not a sandbox.
 - In-place `sed`/`perl` and single-file searches are judged by the last argument only.
 - A command with unbalanced quotes, or any error in the hook itself, is allowed through.
 - With `python3` missing, nothing is enforced.
+- The model cannot invoke the routing command, but a shell call to the script behind it can change the setting:
+  without a prompt during the turn in which you run the command, or whenever permissions are skipped.
 
 ## Compatibility
 
@@ -143,7 +164,7 @@ variables and their precedence over saved settings; saved settings; defaults; of
 `model` or `effort` wins; any internal error lets the call through.
 
 May change in minor releases: the models and efforts behind tiers and modes, protocol wording, denial text,
-exactly which shell commands `enforced` catches, and the files under `scripts/` and `tests/`. New command words,
+agent prompts and tool lists, the minimum Claude Code and Python versions, exactly which shell commands `enforced` catches, and the files under `scripts/` and `tests/`. New command words,
 environment variables and settings keys may be added.
 
 See [CHANGELOG.md](CHANGELOG.md); maintainers, see [DESIGN.md](DESIGN.md). MIT licensed.

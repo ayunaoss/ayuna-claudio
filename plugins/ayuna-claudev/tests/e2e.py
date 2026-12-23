@@ -174,25 +174,17 @@ def agent(kind, prompt):
 
 
 def tiers_scenario(root, mode, expected):
-    """expected: tier or Explore -> (model family, effort or None for unchecked)."""
+    """expected: tier -> (model family, effort)."""
     calls = [agent(f"ayuna-claudev:{t}", f"go {t}") for t in BODIES]
-    if "Explore" in expected:
-        calls.append(agent("Explore", "XPLORE-MARK"))
     run = Run(root, "SCRIPT:" + json.dumps(calls), {"mode": mode, "enforcement": "enforced"})
     run.execute()
     main = run.requests[0]
     check(f"Model Routing Protocol (mode: {mode})" in json.dumps(main), "protocol missing on main thread")
     for name, (family, effort) in expected.items():
-        if name == "Explore":
-            found = [r for r in run.requests
-                     if "XPLORE-MARK" in first_user(r) and "SCRIPT:" not in first_user(r)]
-            check(found, "no request from Explore")
-        else:
-            found = tier_requests(run, name)
-        for req in found:
+        for req in tier_requests(run, name):
             model, level = seen(req)
             check(family in model, f"{name}: model {model}, wanted {family}")
-            check(effort is None or level == effort, f"{name}: effort {level}, wanted {effort}")
+            check(level == effort, f"{name}: effort {level}, wanted {effort}")
     tools = {t["name"] for t in tier_requests(run, "fast-scout")[0]["tools"]}
     check({"Grep", "Glob"} <= tools, f"fast-scout tools: {tools}")
     return "; ".join(f"{n}={'/'.join(str(x) for x in seen(r))}" for n, r in
@@ -201,12 +193,12 @@ def tiers_scenario(root, mode, expected):
 
 def normal(root):
     return tiers_scenario(root, "normal", {"fast-scout": ("haiku", "low"), "medium-builder": ("sonnet", "medium"),
-                                           "heavy-architect": ("opus", "high"), "Explore": ("haiku", None)})
+                                           "heavy-architect": ("opus", "high")})
 
 
 def budget(root):
     return tiers_scenario(root, "budget", {"fast-scout": ("haiku", "low"), "medium-builder": ("haiku", "high"),
-                                           "heavy-architect": ("sonnet", "high"), "Explore": ("haiku", None)})
+                                           "heavy-architect": ("sonnet", "high")})
 
 
 def quality(root):
@@ -402,6 +394,52 @@ def project_env(root):
     check(read(run, "by_main.txt") == "x\n", f"write refused: {results_of(run)}")
 
 
+def own_explore(root):
+    """A user's own Explore agent replaces the built-in one and must keep its model."""
+    run = Run(root, "SCRIPT:" + json.dumps([agent("Explore", "look")]))
+    os.makedirs(os.path.join(run.work, ".claude", "agents"))
+    put(run.work, ".claude/agents/Explore.md",
+        "---\nname: Explore\ndescription: Mine.\nmodel: opus\n---\nOWN-EXPLORE-BODY\n")
+    run.execute()
+    found = [seen(r)[0] for r in run.requests if "OWN-EXPLORE-BODY" in system_of(r)]
+    check(found and all("opus" in model for model in found), f"own Explore ran on {found}")
+
+
+def odd_path(root):
+    """A project path is data, never shell code, and the settings land on that exact project."""
+    odd = os.path.join(root, "a$(touch pwned)`touch pwned2`")
+    os.mkdir(odd)
+    run = Run(root, "/ayuna-claudev:routing budget", args=("--permission-mode", "acceptEdits"), cwd=odd)
+    run.execute()
+    check("mode: budget" in json.dumps(run.requests[0]["messages"]), "command did not run")
+    check(os.listdir(odd) == [], f"path was executed: {os.listdir(odd)}")
+    saved = os.path.dirname(state_path(run.cfg, "ayuna-claudev-inline", odd))
+    check(os.listdir(saved) == [os.path.basename(state_path(run.cfg, "ayuna-claudev-inline", odd))],
+          "saved for another project")
+
+
+def global_install_inside_project(root):
+    """Claude Code turns a user-scope install on everywhere when run where the plugin is already enabled.
+    The README's repair must work."""
+    setup = Installed(root, "local")
+    setup.plugin(setup.a, "enable", ID, "--scope", "local")
+    setup.plugin(setup.a, "install", ID)
+    if setup.enabled(setup.b):
+        setup.plugin(setup.a, "disable", ID, "--scope", "user")
+    check(setup.enabled(setup.a) and not setup.enabled(setup.b), "the documented repair does not work")
+
+
+def uninstall(root):
+    """The README's uninstall order leaves nothing behind."""
+    setup = Installed(root, "user")
+    setup.plugin(setup.a, "enable", ID, "--scope", "local")
+    setup.session(setup.a)
+    if '"local"' in setup.plugin(setup.a, "list", "--json"):
+        setup.plugin(setup.a, "uninstall", ID, "--scope", "local")
+    setup.plugin(setup.a, "uninstall", ID, "--scope", "user")
+    check("ayuna-claudev:" not in setup.session(setup.a), "plugin still loads after uninstall")
+
+
 def skill_grant(root):
     """The mode command must not pre-approve other Python for the rest of its turn."""
     code = "open('by_python.txt', 'w').write('x')"
@@ -438,6 +476,7 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(4) as pool:
         outcomes = list(pool.map(attempt, (normal, budget, quality, enforced, command, default_advisory,
                                         agent_session, builder_edits, env_override, project_env, skill_grant, nested,
+                                        own_explore, odd_path, global_install_inside_project, uninstall,
                                         install_user_project, install_user_local, install_project, install_local)))
     for name, passed, note in outcomes:
         print(f"{'PASS' if passed else 'FAIL'} {name} {note}")

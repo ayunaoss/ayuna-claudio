@@ -2,7 +2,7 @@
   "name": "ayuna-claudev",
   "version": "1.0.0",
   "description": "Routes work from the main thread to tiered subagents by model and effort.",
-  "author": { "name": "Ayuna" },
+  "author": { "name": "Ayuna OSS", "email": "foss@ayuna.io" },
   "license": "MIT",
   "engines": { "claude-code": ">=2.1.339" },
   "keywords": ["model-routing", "subagents", "delegation", "hooks"]

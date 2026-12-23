@@ -1,6 +1,6 @@
 {
   "name": "ayuna-claudio",
-  "owner": { "name": "Ayuna" },
+  "owner": { "name": "Ayuna OSS", "email": "foss@ayuna.io" },
   "description": "Ayuna plugins for Claude Code development workflows.",
   "plugins": [
     {

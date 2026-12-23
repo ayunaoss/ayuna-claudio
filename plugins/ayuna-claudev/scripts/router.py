@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""ayuna-claudev routing (Python 3.8+). `hook` handles SessionStart/PreToolUse; `set <data_dir> <project_dir> [words]`
-changes the project's settings.
+"""ayuna-claudev routing (Python 3.10+). `hook` handles SessionStart/PreToolUse; `set <data_dir>` shows or
+changes a project's settings: stdin holds the project directory on the first line, then the command words.
 AYUNA_CLAUDEV_ROUTING_MODE and AYUNA_CLAUDEV_ROUTING_ENFORCEMENT override the saved state without changing it."""
 import hashlib
 import json
@@ -20,7 +20,6 @@ OVERRIDES = {
     "quality": {"fast-scout": ("sonnet", "low"), "medium-builder": ("opus", "medium"),
                 "heavy-architect": ("opus", "xhigh")},
 }
-EXPLORE = {"normal": "haiku", "budget": "haiku"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 SCOUT, BUILDER, ARCHITECT = (f"`{PREFIX}{tier}`" for tier in BASE)
@@ -49,8 +48,29 @@ WRAPPERS = {"sudo": "ugCprtU", "env": "uCS", "time": "fo", "command": "", "nohup
             "timeout": "sk", "nice": "n", "exec": "a", "stdbuf": "ioe"}
 
 
+def first_line(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.readline(8192).rstrip("\r\n")
+
+
+def linked_key(dot):
+    """The key for a `.git` file (worktree, submodule, separate git dir), or None if it leads nowhere."""
+    try:
+        prefix, _, link = first_line(dot).partition(": ")
+        git_dir = os.path.realpath(os.path.join(os.path.dirname(dot), link))
+        if prefix != "gitdir" or not link or not os.path.isdir(git_dir):
+            return None
+        common = os.path.join(git_dir, "commondir")
+        if os.path.isfile(common):
+            git_dir = os.path.realpath(os.path.join(git_dir, first_line(common)))
+        return os.path.dirname(git_dir) if os.path.basename(git_dir) == ".git" else git_dir
+    except (OSError, ValueError):
+        return None
+
+
 def project_key(project_dir):
-    """The main repository root, so subfolders and worktrees share settings; else the directory itself.
+    """What identifies a project: git's common directory (without a trailing /.git), so subfolders and all
+    kinds of worktree share settings; outside git the directory itself.
     A repository at or above the home directory (dotfiles) only counts when launched in it."""
     start = path = os.path.realpath(project_dir)
     home = os.path.realpath(os.path.expanduser("~"))
@@ -61,12 +81,7 @@ def project_key(project_dir):
         if os.path.isdir(dot):
             return path
         if os.path.isfile(dot):
-            with open(dot, encoding="utf-8", errors="replace") as fh:
-                link = re.match(r"gitdir: *(.+)", fh.read().strip())
-            parent = os.path.dirname(os.path.realpath(os.path.join(path, link[1]))) if link else ""
-            git_dir = os.path.dirname(parent)
-            worktree = os.path.basename(parent) == "worktrees" and os.path.basename(git_dir) == ".git"
-            return os.path.dirname(git_dir) if worktree else path  # otherwise a submodule or the like
+            return linked_key(dot) or path
         if os.path.dirname(path) == path:
             return start
         path = os.path.dirname(path)
@@ -147,7 +162,7 @@ def protocol(state):
         "Rules:",
         "- For composite tasks, scout first, then pass exact file paths and findings to the builder or architect.",
         "- Prefer fast-scout to the built-in Explore agent"
-        + (f"; if you use Explore anyway, pass model {EXPLORE[mode]}." if mode in EXPLORE else "."),
+        + ("." if mode == "quality" else "; if you use that one anyway, pass model haiku."),
         "- Batch related edits into one delegation rather than one per edit.",
         "- If a tier fails twice, go up one tier and pass on what was learned.",
         "- While a subagent runs, do not poll or sleep; its result is delivered.",
@@ -171,8 +186,6 @@ def route(tool_input, mode):
     kind = tool_input.get("subagent_type") or ""
     if tool_input.get("model"):
         return {}
-    if kind == "Explore":
-        return {"model": EXPLORE[mode]} if mode in EXPLORE else {}
     name = kind[len(PREFIX):] if kind.startswith(PREFIX) else None
     if name not in OVERRIDES[mode]:
         return {}
@@ -372,7 +385,7 @@ def hook():
     if event == "SessionStart":
         # Off is only announced where routing may have been on earlier in the conversation.
         configured = forced or (data_dir and os.path.isfile(state_file(data_dir, project)))
-        stale = data.get("source") in ("resume", "compact") and configured
+        stale = data.get("source") in ("resume", "compact", "fork") and configured
         if not data.get("agent_type") and (not off or stale):
             emit(event, additionalContext=protocol(state))
     elif event == "PreToolUse" and not off:
@@ -388,15 +401,19 @@ def hook():
                 emit(event, permissionDecision="deny", permissionDecisionReason=f"{reason} {WAY_OUT}")
 
 
-def set_state(data_dir="", project_dir="", *words):
-    words = [w for arg in words for w in arg.lower().split()]
+def set_state(data_dir, project_dir, words):
+    words = list(dict.fromkeys(words.lower().split()))
     valid = [v for values in CHOICES.values() for v in values] + ["status"]
     unknown = [w for w in words if w not in valid]
     if unknown:
         print(f"Unknown word: {' '.join(unknown)}. Nothing changed. Valid words: {' '.join(valid)}")
         return
-    project = project_key(project_dir or os.getcwd())
     changes = {key: w for w in words for key, values in CHOICES.items() if w in values}
+    if len(words) > max(len(changes), 1):  # two values for one setting, or `status` with a change
+        print(f"These words contradict each other: {' '.join(words)}. Nothing changed. "
+              "Give at most one mode and one enforcement level, or `status` alone.")
+        return
+    project = project_key(project_dir or os.getcwd())
     if changes:
         try:
             save(data_dir, project, changes)
@@ -419,7 +436,8 @@ def main(argv):
         except Exception:
             pass  # fail open: a broken hook must never block work
     elif argv[:1] == ["set"]:
-        set_state(*argv[1:])
+        project_dir, _, words = sys.stdin.read().partition("\n")
+        set_state(argv[1] if len(argv) > 1 else "", project_dir, words)
 
 
 if __name__ == "__main__":

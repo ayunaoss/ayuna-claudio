@@ -8,8 +8,8 @@ A marketplace of Ayuna plugins for Claude Code.
 
 ```
 claude plugin marketplace add ayunaoss/ayuna-claudio
-claude plugin install ayuna-claudev@ayuna-claudio
-claude plugin enable ayuna-claudev@ayuna-claudio --scope local   # run in each project that should use it
+cd ~ && claude plugin install ayuna-claudev@ayuna-claudio         # not inside a project that already uses it
+claude plugin enable ayuna-claudev@ayuna-claudio --scope local    # in the root of each project that should use it
 ```
 
 Keep the `--scope`: without it, `enable` turns the plugin on in every project.

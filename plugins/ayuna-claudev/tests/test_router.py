@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,8 @@ class RouterTest(unittest.TestCase):
         full.update({"CLAUDE_CONFIG_DIR": self.config, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})})
         if data_dir:
             full["CLAUDE_PLUGIN_DATA"] = data_dir
+        if args[0] == "set":  # like the skill: project and words arrive on stdin
+            args, stdin = args[:2], "\n".join([args[2], " ".join(args[3:])])
         done = subprocess.run([sys.executable, ROUTER, *args], input=stdin, env=full, cwd=self.outside,
                               capture_output=True, text=True, timeout=20)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
@@ -192,15 +195,15 @@ class RouterTest(unittest.TestCase):
 
     def test_session_start_off_and_agent(self):
         off, on = self.data_dir(enforcement="off"), self.data_dir()
-        for source in ("startup", "clear", "resume", "compact"):
+        for source in ("startup", "clear", "resume", "compact", "fork"):
             with self.subTest(source=source):
                 event = {"hook_event_name": "SessionStart", "source": source, "cwd": self.project}
                 out = self.run_router(["hook"], json.dumps(event), off)
-                if source in ("resume", "compact"):
+                if source in ("resume", "compact", "fork"):
                     self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], router.OFF)
                 else:
                     self.assertEqual(out, "")
-                if source in ("resume", "compact"):
+                if source in ("resume", "compact", "fork"):
                     unset = tempfile.mkdtemp(dir=self.tmp.name)  # nothing saved, no override: say nothing
                     env = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "off"}
                     self.assertIn("Model Routing Protocol", self.run_router(["hook"], json.dumps(event), unset))
@@ -219,18 +222,19 @@ class RouterTest(unittest.TestCase):
         self.assertLessEqual({"Agent", "Task", "Grep", "Glob", "Bash", *router.EDIT_TOOLS}, matched)
         for event in ("SessionStart", "PreToolUse"):
             self.assertEqual(len(hooks[event]), 1)
-            self.assertEqual(hooks[event][0]["hooks"][0]["args"], ["${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"])
+            self.assertEqual(hooks[event][0]["hooks"][0]["args"], ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"])
         self.assertNotIn("matcher", hooks["SessionStart"][0])
 
         skill = read("skills", "routing", "SKILL.md").split("---")[1].strip().splitlines()
         self.assertIn("disable-model-invocation: true", skill)
-        self.assertIn('set "${CLAUDE_PLUGIN_DATA}" "${CLAUDE_PROJECT_DIR}" $ARGUMENTS', read("skills", "routing", "SKILL.md"))
+        self.assertIn("set \"${CLAUDE_PLUGIN_DATA}\" <<'AYUNA_END'\n${CLAUDE_PROJECT_DIR}\n$ARGUMENTS\nAYUNA_END\n",
+                      read("skills", "routing", "SKILL.md"))
         # Off by default for installs, set on the marketplace entry: in plugin.json it would also disable --plugin-dir.
         plugins = json.loads(read("..", "..", ".claude-plugin", "marketplace.json"))["plugins"]
         entry = next(p for p in plugins if p["name"] == "ayuna-claudev")
         self.assertIs(entry["defaultEnabled"], False)
         self.assertNotIn("defaultEnabled", json.loads(read(".claude-plugin", "plugin.json")))
-        self.assertIn('allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/router.py" set *)', skill)
+        self.assertIn('allowed-tools: Bash(python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/router.py" set *)', skill)
 
         def tools(name):
             return set(re.search(r"^tools: (.+)$", read("agents", name + ".md"), re.M)[1].split(", "))
@@ -243,8 +247,8 @@ class RouterTest(unittest.TestCase):
         tiers = ["ayuna-claudev:fast-scout", "ayuna-claudev:medium-builder", "ayuna-claudev:heavy-architect",
                  "Explore", "general-purpose", "fast-scout"]
         expected = {
-            "normal": [None, None, None, ("haiku", None), None, None],
-            "budget": [None, ("haiku", "high"), ("sonnet", "high"), ("haiku", None), None, None],
+            "normal": [None] * 6,
+            "budget": [None, ("haiku", "high"), ("sonnet", "high"), None, None, None],
             "quality": [("sonnet", "low"), ("opus", "medium"), ("opus", "xhigh"), None, None, None],
         }
         for mode, wanted in expected.items():
@@ -347,7 +351,12 @@ class RouterTest(unittest.TestCase):
         out = run("quality", "turbo")
         self.assertIn("Unknown word: turbo", out)
         self.assertIn("normal budget quality advisory enforced off status", out)
-        self.assertEqual(state()["routing"]["mode"], "budget")
+        for words in (("budget", "quality"), ("enforced", "off"), ("status", "quality"), ("quality", "advisory", "off")):
+            out = run(*words)
+            self.assertIn("contradict", out)
+            self.assertIn("Nothing changed", out)
+        self.assertEqual(state(), self.document("budget", "advisory"))
+        self.assertIn("mode: budget", run("budget", "BUDGET"))
         self.assertIn("mode: budget", run("status"))
         self.assertIn("Routing is off: ignore", run("off"))
         self.assertEqual(state(), self.document("budget", "off"))
@@ -394,12 +403,15 @@ class RouterTest(unittest.TestCase):
         return {"version": 1, "project": self.project, "routing": {"mode": mode, "enforcement": enforcement}}
 
     def repo_layout(self):
-        """A repo with a subfolder, a linked worktree and a submodule, plus a plain directory."""
+        """A repo with a subfolder, a linked worktree and a submodule, plus a plain directory, as git lays them out."""
         root = os.path.realpath(tempfile.mkdtemp(dir=self.tmp.name))
         main, tree, plain = (os.path.join(root, n) for n in ("main", "tree", "plain"))
         sub, module = os.path.join(main, "src", "deep"), os.path.join(main, "module")
-        for path in (os.path.join(main, ".git", "worktrees", "tree"), sub, module, tree, plain):
+        for path in (os.path.join(main, ".git", "worktrees", "tree"), os.path.join(main, ".git", "modules", "module"),
+                     sub, module, tree, plain):
             os.makedirs(path)
+        with open(os.path.join(main, ".git", "worktrees", "tree", "commondir"), "w") as fh:
+            fh.write("../..\n")
         for path, link in ((tree, os.path.join(main, ".git", "worktrees", "tree")), (module, "../.git/modules/module")):
             with open(os.path.join(path, ".git"), "w") as fh:
                 fh.write(f"gitdir: {link}\n")
@@ -408,9 +420,50 @@ class RouterTest(unittest.TestCase):
 
     def test_project_key(self):
         main, sub, tree, module, plain, alias = self.repo_layout()
-        for path, key in ((main, main), (sub, main), (tree, main), (alias, main), (module, module), (plain, plain)):
+        for path, key in ((main, main), (sub, main), (tree, main), (alias, main),
+                          (module, os.path.join(main, ".git", "modules", "module")), (plain, plain)):
             with self.subTest(path=path):
                 self.assertEqual(router.project_key(path), key)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_real_git_layouts_share_one_key(self):
+        root = os.path.realpath(tempfile.mkdtemp(dir=self.tmp.name))
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{what}": "x@example.com" for who in ("AUTHOR", "COMMITTER")
+                                              for what in ("NAME", "EMAIL")}}
+
+        def git(*args, cwd=root):
+            subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, timeout=20)
+
+        at = lambda *parts: os.path.join(root, *parts)
+        git("init", "-q", "plain")
+        git("commit", "-q", "--allow-empty", "-m", "x", cwd=at("plain"))
+        git("worktree", "add", "-q", at("plain-tree"), cwd=at("plain"))
+        git("clone", "-q", "--bare", "plain", "hub/.bare")
+        for name in ("one", "two"):
+            git("worktree", "add", "-q", "-b", name, at("hub", name), cwd=at("hub", ".bare"))
+        with open(at("hub", ".git"), "w") as fh:
+            fh.write("gitdir: ./.bare\n")
+        git("clone", "-q", "--separate-git-dir", at("sep.git"), "plain", "sep")
+        git("worktree", "add", "-q", "-b", "t", at("sep-tree"), cwd=at("sep"))
+        for group in (("plain", "plain-tree"), ("hub", "hub/one", "hub/two"), ("sep", "sep-tree")):
+            with self.subTest(group=group):
+                self.assertEqual(len({router.project_key(at(p)) for p in group}), 1)
+        self.assertEqual(len({router.project_key(at(p)) for p in ("plain", "hub", "sep")}), 3)
+
+    def test_bad_git_files(self):
+        for content in ("", "gitdir: ", "gitdir: /nonexistent", "junk", "gitdir: a\0b", "gitdir: \udcff"):
+            with self.subTest(content=content):
+                path = os.path.realpath(tempfile.mkdtemp(dir=self.tmp.name))
+                with open(os.path.join(path, ".git"), "w", errors="surrogateescape") as fh:
+                    fh.write(content)
+                self.assertEqual(router.project_key(path), path)
+
+    def test_session_cwd_counts_as_project(self):
+        call = {"file_path": os.path.join(self.outside, "a.py")}
+        env = {"CLAUDE_PROJECT_DIR": self.project}
+        self.assertIsNone(self.hook("Write", call, env=env))
+        self.assertIsNotNone(self.hook("Write", call, env=env, cwd=self.outside))
 
     def test_settings_are_per_project(self):
         main, sub, tree, module, plain, _ = self.repo_layout()

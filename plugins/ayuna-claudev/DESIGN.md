@@ -24,15 +24,26 @@ For maintainers: the reasons that the code does not show. The frozen surface is 
 - **Native plugin scopes** decide on or off per project. Our own switch would leave agents, command and hooks
   loaded in projects that never asked for them.
 - **Fail open.** The hook is a guardrail, not a sandbox: a bug or an unparsable command must not stop work.
-- **The command is not model-invocable,** so the model cannot switch off its own guard. Its `allowed-tools`
+- **The command is not model-invocable,** so the model does not switch off its own guard by accident; a shell call
+  to the script still can. Its `allowed-tools`
   rule names this script only; a broad Python rule would pre-approve any Python for that turn.
 
 ## Project key
 
-Settings are keyed on the main repository root, so subfolders and worktrees share them: a `.git` directory, or
-a `.git` file pointing into `<main>/.git/worktrees/`. Submodules stand alone. A repository at or above the home
-directory (dotfiles) counts only when launched in it, or every folder below would share one setting. No
-subprocess: the hook runs on each matching tool call. The file name is the first 16 hex of SHA-256 of the key.
+Settings are keyed on git's common directory, without a trailing `/.git`. A `.git` file is followed to its git
+directory and then through that directory's `commondir`, as git does, so subfolders and every kind of worktree
+(normal, bare hub, separate git dir) share one key; a submodule is keyed on its own `.git/modules/<name>`. A
+`.git` file that leads nowhere is ignored. A repository at or above the home directory (dotfiles) counts only
+when launched in it, or every folder below would share one setting. No subprocess: the hook runs on each
+matching tool call. The file name is the first 16 hex of SHA-256 of the key. Changing any of this orphans
+saved settings.
+
+## Running the script
+
+`python3 -I` ignores `PYTHONPATH` and the user's site packages, so a project's own `random.py` cannot break the
+hook. The command passes the project path and its arguments through a quoted heredoc, so neither is ever
+parsed as shell code. Only this plugin's agents are rewritten: a user's own `Explore` replaces the built-in one
+and must keep its model.
 
 ## Settings schema
 
@@ -44,5 +55,5 @@ user sets that key. A document or `routing` that is not an object is replaced.
 
 ## Python
 
-3.8 is the minimum. `tests/test_contract.py` checks syntax with `ast.parse(feature_version=(3, 8))`, which is
+3.10 is the minimum. `tests/test_contract.py` checks syntax with `ast.parse(feature_version=(3, 10))`, which is
 best effort and says nothing about library calls.

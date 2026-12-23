@@ -49,7 +49,7 @@ class ContractTest(unittest.TestCase):
 
     def command(self, *words, project=None, env=None):
         """The skill's call: returns (mode, enforcement) as reported."""
-        out = self.router(["set", self.data, project or self.project, *words], env=env)
+        out = self.router(["set", self.data], "\n".join([project or self.project, " ".join(words)]), env)
         self.assertRegex(out, r"^mode: \w+, enforcement: \w+", CHANGED)
         first = out.splitlines()[0].split()
         return first[1].rstrip(","), first[3]
@@ -102,6 +102,9 @@ class ContractTest(unittest.TestCase):
         for level in ENFORCEMENT:
             self.same(self.command(level)[1], level)
         self.same(self.command("budget", "enforced"), ("budget", "enforced"))
+        for words in ("normal quality", "advisory off", "status normal"):
+            self.assertIn("Nothing changed", self.router(["set", self.data], f"{self.project}\n{words}"), CHANGED)
+        self.same(self.command("status"), ("budget", "enforced"))
 
     def test_env_over_saved_over_default(self):
         self.command("budget", "enforced")
@@ -152,13 +155,13 @@ class ContractTest(unittest.TestCase):
             with self.subTest(stdin=stdin):
                 self.same(self.router(["hook"], stdin), "")
 
-    def test_python_3_8_syntax(self):
+    def test_minimum_python_syntax(self):
         """Syntax only, and best effort: it says nothing about library calls."""
         for folder, _, names in os.walk(PLUGIN):
             for name in names:
                 if name.endswith(".py"):
                     with self.subTest(file=name):
-                        ast.parse(read(folder, name), name, feature_version=(3, 8))
+                        ast.parse(read(folder, name), name, feature_version=(3, 10))
 
 
 if __name__ == "__main__":
