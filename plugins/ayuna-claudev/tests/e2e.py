@@ -451,6 +451,33 @@ def skill_grant(root):
     check(read(run, "by_python.txt") is None, "python3 -c wrote a file")
 
 
+def verification(root):
+    """A builder that edits and stops without a check is sent back once; one that checked is left alone."""
+    for name, extra, wanted in (("skips", [], 1), ("checks", [["Bash", {"command": "make --version"}]], 0),
+                                ("off", [], 0)):
+        def prompt(work):
+            inner = [["Write", {"file_path": os.path.join(work, "a.py"), "content": "x = 1\n"}], *extra]
+            return "SCRIPT:" + json.dumps([agent("ayuna-claudev:medium-builder", "SCRIPT:" + json.dumps(inner))])
+
+        state = {"mode": "normal", "enforcement": "off"} if name == "off" else None
+        run = Run(os.path.join(root, name), prompt, state, args=(*ACCEPT, "--allowedTools", "Bash(make:*)"))
+        run.execute()
+        check(read(run, "a.py") == "x = 1\n", f"{name}: the builder did not write")
+        last = max((json.dumps(r["messages"]) for r in tier_requests(run, "medium-builder")), key=len)
+        found = last.count("Stop hook feedback")
+        check(found == wanted, f"{name}: sent back {found} times, wanted {wanted}")
+
+
+def reminder(root):
+    """Each prompt carries the reminder, except the command that may be turning routing off."""
+    for name, prompt, wanted in (("plain", "hello", True), ("off", "/ayuna-claudev:routing off", False)):
+        run = Run(os.path.join(root, name), prompt)
+        run.execute()
+        sent = json.dumps(run.requests[0]["messages"])
+        check(("Model routing is on for this project" in sent) == wanted, f"{name}: reminder sent: {not wanted}")
+        check(wanted or "Routing is off: ignore" in sent, "the command did not run")
+
+
 def nested(root):
     inner = "SCRIPT:" + json.dumps([agent("ayuna-claudev:heavy-architect", "go deeper")])
     run = Run(root, "SCRIPT:" + json.dumps([agent("general-purpose", inner)]),
@@ -475,7 +502,7 @@ if __name__ == "__main__":
         sys.exit(0)
     with ThreadPoolExecutor(4) as pool:
         outcomes = list(pool.map(attempt, (normal, budget, quality, enforced, command, default_advisory,
-                                        agent_session, builder_edits, env_override, project_env, skill_grant, nested,
+                                        agent_session, builder_edits, env_override, project_env, skill_grant, nested, verification, reminder,
                                         own_explore, odd_path, global_install_inside_project, uninstall,
                                         install_user_project, install_user_local, install_project, install_local)))
     for name, passed, note in outcomes:

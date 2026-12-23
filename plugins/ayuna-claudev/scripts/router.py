@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ayuna-claudev routing (Python 3.10+). `hook` handles SessionStart/PreToolUse; `set <data_dir>` shows or
+"""ayuna-claudev routing (Python 3.10+). `hook` handles every hook event in hooks.json; `set <data_dir>` shows or
 changes a project's settings: stdin holds the project directory on the first line, then the command words.
 AYUNA_CLAUDEV_ROUTING_MODE and AYUNA_CLAUDEV_ROUTING_ENFORCEMENT override the saved state without changing it."""
 import hashlib
@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 CHOICES = {"mode": ("normal", "budget", "quality"), "enforcement": ("advisory", "enforced", "off")}  # first = default
 ENV = {key: f"AYUNA_CLAUDEV_ROUTING_{key.upper()}" for key in CHOICES}
@@ -30,6 +31,11 @@ NO_SEARCH = (f"Broad search is blocked on the main thread. Delegate it with the 
 NO_INPLACE = f"In-place shell edits of project files are blocked on the main thread. {NO_EDIT}"
 WAY_OUT = ("If the user wants this done on the main thread, or delegation is unavailable, "
            "tell them to run `/ayuna-claudev:routing advisory`.")
+REMINDER = ("Model routing is on for this project: if this request needs more than one or two tool calls, pick a tier and "
+            "delegate it before your first tool call, as the Model Routing Protocol says.")
+UNCHECKED = ("You edited files, or tried to, but ran no test, build or lint after your last edit. Run the narrowest relevant check now, "
+             "fix what it shows, then report again with the command and its result. If nothing changed, or no check "
+             "applies or can run, say so plainly in the report.")
 OFF = "Routing is off: ignore the Model Routing Protocol given earlier in this session."
 
 TOKEN = re.compile(r"""
@@ -66,6 +72,14 @@ def linked_key(dot):
         return os.path.dirname(git_dir) if os.path.basename(git_dir) == ".git" else git_dir
     except (OSError, ValueError):
         return None
+
+# For noticing that a delegated agent changed files and never checked them; best effort, see unchecked().
+CHECKS = re.compile(r"(?<![a-z])(?:tests?|unittest|pytest|tox|nox|jest|vitest|mocha|specs?|rspec|phpunit|ctest|tsc|"
+                    r"[a-z]*lint|[a-z]*check|ruff|flake8|rubocop|mypy|pyright|build|compile|py_compile|compileall|make|"
+                    r"ninja|verify|validate|vet|clippy|gradlew?|mvn|run ci|pre-commit)(?![a-z])", re.I)
+NOT_CHECKS = {"cat", "head", "tail", "less", "ls", "wc", "diff", "grep", "rg", "find", "fd", "sed", "awk", "git", "cd",
+              "echo", "printf", "tee", "cp", "mv", "rm", "mkdir", "touch", "chmod", "test", "["}
+SCRIPTED_WRITE = re.compile(r"""\.write_text\(|\bopen\([^)\n]*,\s*['"][wax]""")
 
 
 def project_key(project_dir):
@@ -147,6 +161,8 @@ def protocol(state):
         return f"`{PREFIX}{name}` ({model}, {effort} effort)"
 
     small_edits = "" if state["enforcement"] == "enforced" else "small one-file edits, "  # enforced blocks them
+    costly = "" if mode == "quality" else "several times the builder's cost. Only for "
+    search = " (search through fast-scout)" if state["enforcement"] == "enforced" else ""
     lines = [
         f"## Model Routing Protocol (mode: {mode})",
         "The user turned this on for this project so that work runs on a suitably priced model. Treat it as their "
@@ -156,17 +172,25 @@ def protocol(state):
         "larger, pick a tier and delegate it with the Agent tool:",
         f"- {tier('fast-scout')}: codebase exploration, finding callers/usages, summarising files, "
         "inspecting logs or configs.",
-        f"- {tier('medium-builder')}: scoped features, routine refactors, tests, standard bug fixes.",
-        f"- {tier('heavy-architect')}: system design, hard multi-file or race-condition debugging, "
-        "security/IAM/auth reviews, risky migrations.",
+        f"- {tier('medium-builder')}: the default for all coding: features, refactors, tests, bug fixes. If the "
+        "requirements are stated, it goes here, however many files or edge cases it has.",
+        f"- {tier('heavy-architect')}: {costly}open-ended system design, bugs whose "
+        "cause is still unknown after a first look, security/IAM/auth reviews, risky migrations, or work the builder "
+        "failed at.",
         "Rules:",
         "- For composite tasks, scout first, then pass exact file paths and findings to the builder or architect.",
         "- Prefer fast-scout to the built-in Explore agent"
         + ("." if mode == "quality" else "; if you use that one anyway, pass model haiku."),
+        "- Brief an agent with the user's requirements word for word, the paths you know and the command that checks "
+        "the work; leave what it can find out itself to the agent.",
         "- Batch related edits into one delegation rather than one per edit.",
-        "- If a tier fails twice, go up one tier and pass on what was learned.",
         "- While a subagent runs, do not poll or sleep; its result is delivered.",
-        "- Check results before reporting them.",
+        "- Verify before reporting: read the diff, not only the agent's report, against each requirement; look for code "
+        f"that depends on what changed but was not updated{search}; make sure the checks ran after the last edit. Do not redo "
+        "the work.",
+        "- Escalate work that falls short: send the same agent the exact failure once (SendMessage keeps its context). "
+        "If it fails again or reports BLOCKED, give the next tier up the request, what was tried and the exact errors. "
+        "If the architect fails too, stop and tell the user what is unresolved.",
         "- The user's explicit choice of agent or model always wins.",
     ]
     if mode != "normal":
@@ -174,7 +198,8 @@ def protocol(state):
     if mode == "budget":
         lines.append("- Budget mode: start at the lowest plausible tier.")
     elif mode == "quality":
-        lines.append("- Quality mode: when in doubt, prefer the higher tier.")
+        lines.append("- Quality mode: features still go to the builder. When in real doubt, prefer the higher tier, and "
+                     "have the architect review risky changes the builder made.")
     if state["enforcement"] == "enforced":
         lines.append("A hook blocks project edits and broad searches on the main thread; "
                      f"do not work around it via the shell. {WAY_OUT}")
@@ -209,9 +234,9 @@ def in_project(path, cwd):
 
 
 def segments(command):
-    """Yield (words, stdin_fed) per simple command. Heredoc bodies, comments and redirections are
-    dropped; quoted text stays inside its word. Raises ValueError on unbalanced quotes."""
-    words, word, heredocs = [], None, []
+    """Yield (words, stdin_fed, output_files) per simple command. Heredoc bodies, comments and other
+    redirections are dropped; quoted text stays inside its word. Raises ValueError on unbalanced quotes."""
+    words, word, heredocs, outputs = [], None, [], []
     fed = redirect = False
     pos = 0
     while pos <= len(command):
@@ -233,18 +258,20 @@ def segments(command):
         if word is not None:
             if not redirect:
                 words.append(word)
+            elif redirect in (">", ">>", ">|", "&>", "&>>", "1>", "1>>"):
+                outputs.append(word)
             word, redirect = None, False
         if kind == "heredoc":
             heredocs.append(match.group("single") or match.group("double") or match.group("bare"))
             fed = True
         elif kind == "redir":
-            redirect = True
+            redirect = text
             fed = fed or text.lstrip("0123456789") in ("<", "<<<")
         elif kind == "op":
             redirect = False
             if words:
-                yield words, fed
-                words, fed = [], False
+                yield words, fed, outputs
+                words, fed, outputs = [], False, []
             if text in ("|", "|&"):
                 fed = True
             elif text not in ("\n", "("):
@@ -365,8 +392,62 @@ def check(tool, tool_input, cwd, planning):
             commands = list(segments(tool_input.get("command") or ""))
         except ValueError:
             return None
-        return next(filter(None, (check_command(w, fed, cwd) for w, fed in commands)), None)
+        return next(filter(None, (check_command(w, fed, cwd) for w, fed, _ in commands)), None)
     return None
+
+
+def bash_effect(command, cwd):
+    """"checked", "changed" or None. A command that does both counts as checked: the check usually comes last."""
+    changed = bool(SCRIPTED_WRITE.search(command))
+    try:
+        for words, fed, outputs in segments(command):
+            words = strip_wrappers(words)
+            name = os.path.basename(words[0]) if words else ""
+            if name and name not in NOT_CHECKS and CHECKS.search(" ".join(words)):
+                return "checked"
+            if name == "tee":
+                outputs = outputs + [w for w in words[1:] if not w.startswith("-")]
+            changed = (changed or check_command(words, fed, cwd) == NO_INPLACE
+                       or any(not f.startswith("/dev/") and in_project(f, cwd) for f in outputs))
+    except ValueError:
+        return None
+    return "changed" if changed else None
+
+
+def unchecked(data, data_dir):
+    """Tracks our editing agents. True when one finishes with file changes it has not checked, but only the first
+    time: its marker then says "sent" for good, so an agent can never be sent back in a loop."""
+    agent, agent_id = data.get("agent_type"), data.get("agent_id")
+    if not (data_dir and agent_id and agent in (f"{PREFIX}medium-builder", f"{PREFIX}heavy-architect")):
+        return False
+    marker = os.path.join(data_dir, "unchecked", hashlib.sha256(str(agent_id).encode()).hexdigest()[:16])
+    state = first_line(marker) if os.path.exists(marker) else ""
+    if state == "sent":
+        return False
+    tool, tool_input, cwd = data.get("tool_name"), data.get("tool_input") or {}, data.get("cwd") or os.getcwd()
+    finishing = data.get("hook_event_name") == "SubagentStop" or tool == "SubagentHandback"
+    effect = None
+    if tool in EDIT_TOOLS:
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        effect = "changed" if path and in_project(path, cwd) else None
+    elif tool == "Bash":
+        effect = bash_effect(tool_input.get("command") or "", cwd)
+    if effect == "changed" or (finishing and state):
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w") as fh:
+            fh.write("sent" if finishing else "changed")
+    elif effect == "checked" and state:
+        os.remove(marker)
+    return bool(finishing and state)
+
+
+def remove_old_markers(data_dir):
+    """Agents that were stopped midway leave theirs behind."""
+    folder = os.path.join(data_dir or "", "unchecked")
+    if data_dir and os.path.isdir(folder):
+        for entry in os.scandir(folder):
+            if entry.stat().st_mtime < time.time() - 7 * 86400:
+                os.remove(entry.path)
 
 
 def emit(event, **fields):
@@ -388,12 +469,22 @@ def hook():
         stale = data.get("source") in ("resume", "compact", "fork") and configured
         if not data.get("agent_type") and (not off or stale):
             emit(event, additionalContext=protocol(state))
+        remove_old_markers(data_dir)
+    elif event == "UserPromptSubmit" and not off and not delegated:
+        # Not on our own command (it may be turning routing off) nor when a subagent reports back.
+        if not str(data.get("prompt")).lstrip().startswith((f"/{PREFIX}routing", "<task-notification>")):
+            emit(event, additionalContext=REMINDER)
+    elif event == "SubagentStop" and not off:
+        if unchecked(data, data_dir):
+            print(json.dumps({"decision": "block", "reason": UNCHECKED}))
     elif event == "PreToolUse" and not off:
         tool, tool_input = data.get("tool_name"), data.get("tool_input") or {}
         if tool in ("Agent", "Task"):
             changes = route(tool_input, state["mode"])
             if changes:
                 emit(event, updatedInput={**tool_input, **changes})
+        elif unchecked(data, data_dir):  # in auto mode agents report through SubagentHandback, before they stop
+            emit(event, permissionDecision="deny", permissionDecisionReason=UNCHECKED)
         elif state["enforcement"] == "enforced" and not delegated:
             planning = data.get("permission_mode") == "plan"
             reason = check(tool, tool_input, data.get("cwd") or os.getcwd(), planning)

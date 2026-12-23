@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -212,6 +213,83 @@ class RouterTest(unittest.TestCase):
                     agent = json.dumps(dict(event, agent_type="x"))
                     self.assertEqual(self.run_router(["hook"], agent, data), "")
 
+    def test_bash_effect(self):
+        cases = {
+            "checked": ["python3 -m unittest discover tests", "npm test", "cd a && npm run lint", "make", "./run_tests.sh",
+                        "cargo clippy", "tsc -p .", "timeout 60 pytest -q | tail -3", "sed -i s/a/b/ x.py && pytest",
+                        "python3 - <<'E'\nopen('a','w').write('x')\nE\npython3 -m pytest", "npm run typecheck", "rubocop",
+                        "shellcheck a.sh", "rake spec", "terraform validate", "npm run ci", "pre-commit run", "ninja"],
+            "changed": ["sed -i s/a/b/ x.py", "cat > src/a.py <<'E'\nx = 1\nE", "echo x >> notes.md",
+                        "python3 - <<'E'\nopen('a.py', 'w').write('x')\nE", "python3 - <<'E'\nPath('a').write_text('x')\nE", "node gen.js > out.json",
+                        "git show HEAD:a | tee -a a.py", "echo x &> log.txt"],
+            None: ["cat tests/test_a.py", "ls tests", "git diff tests", "grep -n test a.py", "mkdir build", "echo x > /dev/null",
+                   "cat a 2>/dev/null", "cat > /tmp/probe.py <<'E'\nx\nE", "sed -n 1,5p a", "latest --now", "echo 'unbalanced", "",
+                   "cat /etc/hosts | awk '$1 > 3'", "echo 'a -> b'", "cat a.py | grep '<div>'", "npm ci", "ls 2> err.txt",
+                   "ls 2>&1", "sed -i s/a/b/ /tmp/x"],
+        }
+        for expected, commands in cases.items():
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(router.bash_effect(command, "/srv/project"), expected)
+
+    def test_unchecked_changes_are_sent_back_once(self):
+        edit, run = ("Edit", {"file_path": "a.py"}), ("Bash", {"command": "pytest -q"})
+        builder, architect = "ayuna-claudev:medium-builder", "ayuna-claudev:heavy-architect"
+
+        def finish(steps, agent=builder, stop=False, data=None, agent_id="a1"):
+            """True if the agent is sent back; the steps themselves must never be answered."""
+            data = data or self.data_dir()
+            who = {"agent_type": agent, "agent_id": agent_id}
+            for step in steps:
+                self.assertIsNone(self.hook(*step, data_dir=data, **who))
+            if not stop:
+                out = self.hook("SubagentHandback", {"message": "done"}, data, **who)
+                self.assertIn(out and out["permissionDecision"], (None, "deny"))
+                return bool(out)
+            event = {"hook_event_name": "SubagentStop", "cwd": self.project, **who}
+            out = self.run_router(["hook"], json.dumps(event), data)
+            self.assertIn(out and json.loads(out)["decision"], ("", "block"))
+            return bool(out)
+
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                self.assertTrue(finish([edit], stop=stop))
+                self.assertTrue(finish([run, edit], architect, stop))
+                self.assertFalse(finish([edit, run], stop=stop))
+                self.assertFalse(finish([], stop=stop))
+                self.assertFalse(finish([("Write", {"file_path": os.path.join(self.outside, "a")})], stop=stop))
+                self.assertFalse(finish([edit], "general-purpose", stop))
+                self.assertFalse(finish([edit], stop=stop, data=self.data_dir(enforcement="off")))
+                data = self.data_dir()
+                self.assertTrue(finish([edit], stop=stop, data=data))
+                self.assertFalse(finish([], stop=stop, data=data))  # only once
+                self.assertFalse(finish([edit], stop=stop, data=data))  # nor after further edits: it could loop
+                finish_other = finish([], stop=stop, data=data, agent_id="../../a2")
+                self.assertFalse(finish_other)
+
+    def test_old_markers_are_removed(self):
+        data = self.data_dir()
+        folder = os.path.join(data, "unchecked")
+        os.mkdir(folder)
+        for name, age in (("old", 8), ("new", 1)):
+            path = os.path.join(folder, name)
+            with open(path, "w"):
+                pass
+            os.utime(path, (time.time() - age * 86400,) * 2)
+        self.session(data)
+        self.assertEqual(os.listdir(folder), ["new"])
+
+    def test_reminder(self):
+        event = {"hook_event_name": "UserPromptSubmit", "cwd": self.project, "prompt": "x"}
+        ask = lambda data, **extra: self.run_router(["hook"], json.dumps({**event, **extra}), data)
+        out = json.loads(ask(self.data_dir()))["hookSpecificOutput"]
+        self.assertEqual(out, {"hookEventName": "UserPromptSubmit", "additionalContext": router.REMINDER})
+        self.assertEqual(ask(self.data_dir(enforcement="off")), "")
+        self.assertEqual(ask(self.data_dir(), agent_type="x"), "")
+        for prompt in ("/ayuna-claudev:routing off", "<task-notification>\n<task-id>a</task-id>"):
+            self.assertEqual(ask(self.data_dir(), prompt=prompt), "")
+        self.assertIn("Model routing is on", ask(self.data_dir(), prompt="/review"))
+
     def test_wiring(self):
         def read(*parts):
             with open(os.path.join(PLUGIN, *parts)) as fh:
@@ -219,8 +297,11 @@ class RouterTest(unittest.TestCase):
 
         hooks = json.loads(read("hooks", "hooks.json"))["hooks"]
         matched = set(hooks["PreToolUse"][0]["matcher"].split("|"))
-        self.assertLessEqual({"Agent", "Task", "Grep", "Glob", "Bash", *router.EDIT_TOOLS}, matched)
-        for event in ("SessionStart", "PreToolUse"):
+        self.assertLessEqual({"Agent", "Task", "Grep", "Glob", "Bash", "SubagentHandback", *router.EDIT_TOOLS}, matched)
+        stop = re.compile(hooks["SubagentStop"][0]["matcher"])
+        self.assertEqual([bool(stop.search(f"ayuna-claudev:{t}")) for t in router.BASE], [False, True, True])
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStop"})
+        for event in hooks:
             self.assertEqual(len(hooks[event]), 1)
             self.assertEqual(hooks[event][0]["hooks"][0]["args"], ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"])
         self.assertNotIn("matcher", hooks["SessionStart"][0])
@@ -300,7 +381,7 @@ class RouterTest(unittest.TestCase):
             for enforcement in ("enforced", "advisory"):
                 text = self.session(self.data_dir(mode, enforcement))
                 with self.subTest(mode=mode, enforcement=enforcement):
-                    self.assertLessEqual(len(text.split()), 280)
+                    self.assertLessEqual(len(text.split()), 430)  # every session pays for it
                     self.assertIn("it takes precedence over general guidance", text)
                     self.assertIn("do not poll or sleep", text)
                     self.assertEqual("small one-file edits" in text, enforcement == "advisory")

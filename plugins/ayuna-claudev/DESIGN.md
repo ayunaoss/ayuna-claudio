@@ -28,6 +28,27 @@ For maintainers: the reasons that the code does not show. The frozen surface is 
   to the script still can. Its `allowed-tools`
   rule names this script only; a broad Python rule would pre-approve any Python for that turn.
 
+## Verification
+
+- **A marker file, not the transcript.** PreToolUse already sees each edit and shell call, so an edit creates
+  `<data>/unchecked/<hash of agent_id>`, a check removes it, and finding it at the end means the work is
+  unchecked. The transcript's format is not documented and it can lag behind. When an agent is
+  sent back, its marker says "sent" for good: a marker that new edits could renew made an agent loop 15 times
+  in a test.
+- **Two places to catch the end.** In auto mode an agent reports through the `SubagentHandback` tool, where only a
+  PreToolUse denial comes in time. In other modes `SubagentStop` does it.
+- **No extra reviewing agent.** In our benchmark every builder ran its tests, and the one missed requirement passed
+  them: code that depended on the change was overlooked. Hence the instructions to look for dependent code and
+  to read the diff, which cost far less than a second model reading everything again.
+  They have a price: in one budget run the review found two missed requirements, and fixing them took the task from
+  about $0.20 to $1.02.
+- **The reminder on each prompt** exists because one benchmark run ignored the protocol given at session start. It
+  is left out for our own command, where the hook runs before `off` is saved and would contradict it, and when a
+  subagent reports back, which also arrives as a prompt.
+- **The architect is described as a last resort,** in the protocol and in its own description, because a run that
+  picked it for an ordinary feature cost over five times as much. Re-check tier choice with live models before
+  rewording either.
+
 ## Project key
 
 Settings are keyed on git's common directory, without a trailing `/.git`. A `.git` file is followed to its git

@@ -2,8 +2,39 @@
 
 A Claude Code plugin that keeps the main thread as an orchestrator and sends other work to three subagents,
 each with its own model and effort. At session start the main thread receives a short routing protocol; a
-hook sets the tier models for the current mode and, if you turn enforcement on, blocks project edits and
-broad searches there.
+hook sets the tier models for the current mode, has agents check their edits and, if you turn enforcement on,
+blocks project edits and broad searches there.
+
+## Does it save money?
+
+With Opus as the main model, yes: about half. With Sonnet as the main model, not dependably.
+
+| Main model and mode | Cost of three tasks | Compared with the same model alone | Runs |
+|---|---|---|---|
+| Opus alone | $3.86 | | 3 |
+| Opus, `normal` | $1.68 | **56% less** | 8 |
+| Sonnet alone | $1.12 | | 5 |
+| Sonnet, `normal` | $1.55 | 38% more; about the same without one run that picked the wrong tier | 8 |
+| Sonnet, `budget` | $1.06 | 5% less, varying widely | 8 |
+
+- **Working on Opus?** Use `normal`. This is where the plugin pays off.
+- **Working on Sonnet?** Choosing Sonnet is already most of the saving. `budget` usually cost less ($0.18 to $0.32 a task),
+  but one run did not delegate ($0.50) and one had its work sent back for two missed requirements ($1.02).
+- **Checking costs money.** That $1.02 run ended with better code than the cheap ones. Verification trades some of the
+  saving for quality.
+- **Small jobs** can cost more when delegated, so the protocol keeps work of one or two tool calls on the main thread.
+
+**Quality** was about the same in every setup. No run broke the project's own tests, and each missed at most two of
+24 to 30 hidden tests. An independent reviewer scored 15 of the patches without knowing their origin: setups with
+the plugin averaged 6.5 to 7.2 out of 10, those without it 6.7. Every setup, Opus alone included, wrote at least one
+patch with a defect the tests did not catch, so review the result as you would any other.
+
+**How this was measured:** real sessions in December 2026 (Opus 5.5, Sonnet 5.5, Haiku 5.5) on three medium-sized
+features with clearly stated requirements in one Python project, Python-Markdown. The table adds up the average cost of
+each task, counting every run. It is a small sample, with one to three runs per task (four in one case), and the runs
+span the versions made during development, so expect other numbers on your work. The wrong-tier run sent a feature to
+the Opus architect and cost $2.30 instead of about $0.45. The protocol was tightened after it and this has not recurred, but
+nothing makes it impossible.
 
 ## Requirements
 
@@ -98,14 +129,31 @@ The budget and quality protocol asks for both up front to avoid the extra round.
 
 Delegated agents have only the tools listed in their definition, so no MCP tools or skills.
 
+## Verification and escalation
+
+Cheaper models only pay off if their work holds up, so the plugin asks for three checks:
+
+1. **The agent checks itself.** The builder looks for everything that depends on what it changes and tests each
+   requirement. If the builder or architect changed files but ran no test, build or lint after its last edit, a
+   hook sends it back. An agent is sent back at most once, so this cannot loop.
+2. **The main thread reviews.** The protocol has it read the diff, not only the agent's report, against each
+   requirement.
+3. **Failed work escalates.** The same agent gets the exact failure once. If it fails again or reports
+   `BLOCKED:`, the next tier up takes over with what was tried. If the architect fails too, Claude stops and tells
+   you what is unresolved.
+
+Only the send-back is enforced by a hook; the rest are instructions, which Claude can miss. All of it applies in
+`advisory` and `enforced`, and none of it in `off`.
+
 ## Enforcement
 
-- `advisory` (default): protocol and model rewrites only; nothing is denied.
+- `advisory` (default): protocol, a one-line reminder with each prompt, model rewrites and verification; nothing
+  is denied on the main thread.
 - `enforced`: the hook denies, on the main thread only, edits to files inside the project (except
   under the Claude config dir), Grep over anything but a single file, wildcard Glob, and in Bash: `find`, `fd`,
   recursive `grep`, `rg`, `git grep` and `sed -i` / `perl -i`. In plan mode the edit-tool check is skipped.
   Every denial tells you the way out: `/ayuna-claudev:routing advisory`.
-- `off`: no rewrites or denials; a resumed or compacted session is told to ignore the earlier protocol.
+- `off`: no reminder, rewrites, verification or denials; a resumed or compacted session is told to ignore the earlier protocol.
 
 Subagents are not restricted. Sessions started with `--agent` are not enforced and get no protocol, because
 you chose that agent. For the edit check, "project" means the directory Claude Code was launched in
@@ -139,8 +187,6 @@ settings, which they do not change. The command shows when one is in effect.
 ## Tips
 
 - A plugin cannot set the main thread's model. Use `/model sonnet`, or `"model": "sonnet"` in settings.
-- On a Sonnet main thread, sending edits to the Sonnet builder keeps the main context small but does not
-  make the tokens cheaper.
 
 ## Known gaps
 
@@ -152,6 +198,9 @@ The hook is a guardrail, not a sandbox.
 - In-place `sed`/`perl` and single-file searches are judged by the last argument only.
 - A command with unbalanced quotes, or any error in the hook itself, is allowed through.
 - With `python3` missing, nothing is enforced.
+- Verification recognises checks and shell edits by their names and usual forms. An unusual test command or an edit
+  that was refused can cause one needless send-back; a refused check counts as run; and files changed by a custom
+  script are not noticed.
 - The model cannot invoke the routing command, but a shell call to the script behind it can change the setting:
   without a prompt during the turn in which you run the command, or whenever permissions are skipped.
 
@@ -164,7 +213,7 @@ variables and their precedence over saved settings; saved settings; defaults; of
 `model` or `effort` wins; any internal error lets the call through.
 
 May change in minor releases: the models and efforts behind tiers and modes, protocol wording, denial text,
-agent prompts and tool lists, the minimum Claude Code and Python versions, exactly which shell commands `enforced` catches, and the files under `scripts/` and `tests/`. New command words,
+the reminder, how verification and the send-back work, agent prompts and tool lists, the minimum Claude Code and Python versions, exactly which shell commands `enforced` catches, and the files under `scripts/` and `tests/`. New command words,
 environment variables and settings keys may be added.
 
 See [CHANGELOG.md](CHANGELOG.md); maintainers, see [DESIGN.md](DESIGN.md). MIT licensed.

@@ -1,5 +1,5 @@
 {
-  "description": "Gives the main thread the routing protocol, sets tier models per mode and enforces delegation.",
+  "description": "Gives the main thread the routing protocol, sets tier models per mode, enforces delegation and has agents check their edits.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,7 +7,11 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
+            "args": [
+              "-I",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/router.py",
+              "hook"
+            ],
             "timeout": 5
           }
         ]
@@ -15,12 +19,49 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|Grep|Glob|Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Agent|Task|Grep|Glob|Bash|Edit|Write|MultiEdit|NotebookEdit|SubagentHandback",
         "hooks": [
           {
             "type": "command",
             "command": "python3",
-            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"],
+            "args": [
+              "-I",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/router.py",
+              "hook"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-I",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/router.py",
+              "hook"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^ayuna-claudev:(medium-builder|heavy-architect)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-I",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/router.py",
+              "hook"
+            ],
             "timeout": 5
           }
         ]
