@@ -1,0 +1,13 @@
+{
+  "name": "ayuna-claudio",
+  "owner": { "name": "Ayuna" },
+  "description": "Ayuna plugins for Claude Code development workflows.",
+  "plugins": [
+    {
+      "name": "ayuna-claudev",
+      "source": "./plugins/ayuna-claudev",
+      "defaultEnabled": false,
+      "description": "Routes work from the main thread to tiered subagents by model and effort."
+    }
+  ]
+}

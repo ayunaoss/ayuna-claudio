@@ -1,0 +1,158 @@
+# ayuna-claudev
+
+A Claude Code plugin that keeps the main thread as an orchestrator and sends other work to three subagents,
+each with its own model and effort. At session start the main thread receives a short routing protocol; a
+hook sets the tier models for the current mode and, if you turn enforcement on, blocks project edits and
+broad searches there.
+
+## Requirements
+
+- Claude Code 2.1.339 or later.
+- `python3` 3.8 or later on PATH. Tested on 3.12 and 3.13; 3.8 is the declared minimum, checked for syntax only.
+- Linux (tested). macOS and WSL should work but have not been tested. Native Windows is not supported.
+
+## Install
+
+The plugin is off until you enable it for a project. Where it is not enabled it adds nothing: no agents,
+command, hooks or protocol.
+
+```
+claude plugin marketplace add <path-or-repo>
+```
+
+Run the commands below from the project's root folder, and always pass `--scope`.
+
+### Global, enabled per project (recommended)
+
+```
+claude plugin install ayuna-claudev@ayuna-claudio                  # once; stays off
+claude plugin enable ayuna-claudev@ayuna-claudio --scope local     # in each project; or --scope project
+```
+
+Turn it off again in a project (use the scope you enabled it with):
+
+```
+claude plugin disable ayuna-claudev@ayuna-claudio --scope local
+```
+
+### Single project only
+
+Installing does not enable it, so both commands are needed. Use `local` or `project` in both.
+
+```
+claude plugin install ayuna-claudev@ayuna-claudio --scope local
+claude plugin enable ayuna-claudev@ayuna-claudio --scope local
+```
+
+Turn it off with the `disable` command above.
+
+### Which scope
+
+| Scope | Written to | Who gets it | Subfolder launch | Git worktrees |
+|---|---|---|---|---|
+| `local` | `.claude/settings.local.json` | just you | enabled | enabled |
+| `project` | `.claude/settings.json` (commit it) | you and teammates | **not** enabled | enabled, once committed |
+
+Teammates need the marketplace added; if the plugin then does not load, they also run the `install` command
+with `--scope project`. `--scope user` on `enable` would turn it on in every project.
+
+To try it without installing: `claude --plugin-dir plugins/ayuna-claudev`.
+
+## Tiers and modes
+
+Model / effort per mode:
+
+| Agent | Used for | normal | budget | quality |
+|---|---|---|---|---|
+| `ayuna-claudev:fast-scout` | exploration, callers, summaries, logs | haiku / low | haiku / low | sonnet / low |
+| `ayuna-claudev:medium-builder` | scoped features, refactors, tests, bug fixes | sonnet / medium | haiku / high | opus / medium |
+| `ayuna-claudev:heavy-architect` | design, hard debugging, security, migrations | opus / high | sonnet / high | opus / xhigh |
+| built-in `Explore` | | haiku | haiku | unchanged |
+
+A `model` set explicitly on an Agent call is never overridden (nor is its effort), and neither is an explicit `effort`.
+The models also apply to Agent calls made by subagents.
+
+In auto permission mode, an Agent call whose input the hook changed is refused once ("a hook changed this
+call's input after auto mode reviewed it"); Claude then retries with `model` and `effort` set, which succeeds.
+The budget and quality protocol asks for both up front to avoid the extra round.
+
+Delegated agents have only the tools listed in their definition, so no MCP tools or skills.
+
+## Enforcement
+
+- `advisory` (default): protocol and model rewrites only; nothing is denied.
+- `enforced`: the hook denies, on the main thread only, edits to files inside the project (except
+  under the Claude config dir), Grep over anything but a single file, wildcard Glob, and in Bash: `find`, `fd`,
+  recursive `grep`, `rg`, `git grep` and `sed -i` / `perl -i`. In plan mode the edit-tool check is skipped.
+  Every denial tells you the way out: `/ayuna-claudev:routing advisory`.
+- `off`: no rewrites or denials; a resumed or compacted session is told to ignore the earlier protocol.
+
+Subagents are not restricted. Sessions started with `--agent` are not enforced and get no protocol, because
+you chose that agent. For the edit check, "project" means the directory Claude Code was launched in.
+
+If you turn on `enforced`, override it with `advisory` for headless runs and for sessions where the Agent tool
+is disabled or denied. It also stops other plugins and skills from editing project files on the main thread.
+
+## Command
+
+```
+/ayuna-claudev:routing [normal|budget|quality] [advisory|enforced|off]
+```
+
+With no argument or `status` it shows the current settings and which project they belong to. Only you can run
+it; the model cannot.
+
+Settings are per project, stored in the plugin's data directory (not in your repository). A repository's
+subfolders and worktrees share one setting; a submodule has its own; outside git it is the launch folder. A
+repository at or above your home folder counts only when you launch in it. A
+change affects other open sessions of the same project immediately, without telling them. Uninstalling the
+plugin's last installation deletes the settings.
+
+### Environment overrides
+
+`AYUNA_CLAUDEV_ROUTING_MODE` and `AYUNA_CLAUDEV_ROUTING_ENFORCEMENT` take the same values as the command and win over the saved
+settings, which they do not change. The command shows when one is in effect.
+
+- Per run: `AYUNA_CLAUDEV_ROUTING_ENFORCEMENT=advisory claude -p ...`
+- Per project, in `.claude/settings.json`: `{"env": {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "advisory"}}`
+
+## Tips
+
+- A plugin cannot set the main thread's model. Use `/model sonnet`, or `"model": "sonnet"` in settings.
+- On a Sonnet main thread, sending edits to the Sonnet builder keeps the main context small but does not
+  make the tokens cheaper.
+
+## Known gaps
+
+The hook is a guardrail, not a sandbox.
+
+- Shell redirection (`cat > file`, `tee`) and other ways of writing files are not blocked.
+- Searches hidden from the parser are not seen: `"$(find .)"` inside quotes, `bash -c '...'`, scripts, aliases.
+- Relative paths are resolved against the session's working directory; a `cd` within the command is not followed.
+- In-place `sed`/`perl` and single-file searches are judged by the last argument only.
+- A command with unbalanced quotes, or any error in the hook itself, is allowed through.
+- With `python3` missing, nothing is enforced.
+
+## Compatibility
+
+This plugin uses semantic versioning.
+
+Stable within a major version: the plugin, marketplace, agent and command names; command words; environment
+variables and their precedence over saved settings; saved settings; defaults; off until enabled; an explicit
+`model` or `effort` wins; any internal error lets the call through.
+
+May change in minor releases: the models and efforts behind tiers and modes, protocol wording, denial text,
+exactly which shell commands `enforced` catches, and the files under `scripts/` and `tests/`. New command words,
+environment variables and settings keys may be added.
+
+See [CHANGELOG.md](CHANGELOG.md); maintainers, see [DESIGN.md](DESIGN.md). MIT licensed.
+
+## Tests
+
+```
+python3 -m unittest discover -s plugins/ayuna-claudev/tests
+python3 plugins/ayuna-claudev/tests/e2e.py
+```
+
+`e2e.py` runs the real `claude` CLI against a mock API on localhost (no login, no cost); it is skipped if
+`claude` is not on PATH.

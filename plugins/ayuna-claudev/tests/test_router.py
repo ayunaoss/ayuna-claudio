@@ -1,0 +1,439 @@
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROUTER = os.path.join(PLUGIN, "scripts", "router.py")
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(ROUTER))
+import router  # noqa: E402  (only for its tables)
+
+SEARCH_DENIED = [
+    "find .", "find . -name '*.py'", "find . -maxdepth 2", "fd foo", "fdfind foo", "/usr/bin/find .",
+    "cd src\nfind .", "cd x && grep -rn foo", "ls; grep -R foo src", "grep -inR foo", "grep --recursive foo .",
+    "grep --dereference-recursive foo", "egrep -r foo", "fgrep -nr foo", "grep -n -r foo src", "echo $(find .)",
+    "echo `find .`", "(find .)", "diff <(find .) x", "FOO=1 find .", "sudo -u root find .", "env A=1 fd x",
+    "time nohup find .", "ls | xargs grep -r foo", "echo . | xargs find", "if true; then find .; fi",
+    "rg foo", "rg foo src", "ripgrep foo .", "ps | rg foo src", "cat f | rg -e foo src", "git grep foo",
+    "git -C sub grep foo", "git --no-pager grep foo", "cat <<EOF\nhi\nEOF\nfind .",
+    'echo "<<EOF"\nfind .', "cat <<< x\nfind .", "find . 2>/dev/null", "grep -r foo . > out.txt",
+    "ls # it's fine\nfind .", "true |& true && find .",
+    "timeout 5 find .", "timeout -s KILL 5 find .", "timeout --signal KILL 1m grep -r x .", "nice find .",
+    "nice -n 5 fd x", "exec find .", "stdbuf -oL rg foo", "stdbuf -o L find .",
+    "cat <<'end-of-file'\nit's\nend-of-file\nfind .", "cat <<E.1\nhi\nE.1\nfind .", "echo $((1<<2))\nfind .",
+]
+INPLACE_DENIED = [
+    "sed -i s/a/b/ f.txt", "sed -i.bak s/a/b/ f.txt", "sed --in-place s/a/b/ f.txt", "sed -Ei s/a/b/ f.txt",
+    "perl -i -pe s/a/b/ f.txt", "perl -pi -e s/a/b/ f.txt", "perl -pi.bak -e s/a/b/ f.txt",
+    "ls | xargs sed -i s/a/b/", "cd sub && sed -i s/a/b/ g.txt",
+]
+ALLOWED = [
+    "ls -la", "git status", "python3 -m unittest", "grep foo f.txt", "grep --color foo file",
+    "grep -e foo-bar f", "grep -e -r f.txt", "grep foo-bar -- -r", "grep -rn foo f.txt",
+    "find . -maxdepth 1", "find /x -maxdepth 0 -type d", 'git commit -m "x; find y"', "echo 'a | rg foo'",
+    "echo ';' find .", "ps | rg foo", "ps |\n rg -i foo", "ps | rg -A 3 foo", "rg foo < f.txt", "rg foo f.txt",
+    "rg foo f.txt 2>&1", "rg --version", "rg --help", "git grep foo f.txt", "git -C sub grep foo g.txt",
+    "git log --grep=find", "cat <<EOF\nfind .\nEOF", "cat <<-'END' > x\n\tfind .\n\tEND\nls", "ls # find .",
+    "command -v rg", "which find", "echo find", "grep -r 'unbalanced", "sed -n 1p f.txt", "sed s/i/x/ f.txt",
+    "perl -Mstrict -e 1", "timeout 5 ls", "nice -n 5 make", "cat <<end-of-file\nfind .\nend-of-file",
+    'cat <<"a.b"\nfind .\na.b\nls', "perl -pe s/a/b/ f.txt", "sed -i s/a/b/ /nonexistent/plan.md", "cat > f.txt", "",
+]
+
+
+def state_path(data_dir, project):
+    return os.path.join(data_dir, "projects", hashlib.sha256(project.encode()).hexdigest()[:16] + ".json")
+
+
+class RouterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = os.path.realpath(cls.tmp.name)
+        cls.project, cls.outside, cls.config = (os.path.join(root, n) for n in ("project", "outside", "config"))
+        for path in (cls.project, cls.outside, cls.config, os.path.join(cls.project, "sub")):
+            os.mkdir(path)
+        for name in ("f.txt", "file", "f", "sub/g.txt"):
+            open(os.path.join(cls.project, name), "w").close()
+        os.symlink(cls.outside, os.path.join(cls.project, "link"))
+        os.mkdir(os.path.join(cls.project, ".git"))
+        cls.enforced = os.path.join(root, "enforced")
+        os.makedirs(os.path.dirname(state_path(cls.enforced, cls.project)))
+        with open(state_path(cls.enforced, cls.project), "w") as fh:
+            fh.write('{"routing": {"enforcement": "enforced"}}')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def data_dir(self, mode=None, enforcement=None, raw=None, project=None):
+        path = tempfile.mkdtemp(dir=self.tmp.name)
+        if raw is None:
+            chosen = (("mode", mode), ("enforcement", enforcement))
+            raw = json.dumps({"routing": {k: v for k, v in chosen if v}})
+        target = state_path(path, project or self.project)
+        os.makedirs(os.path.dirname(target))
+        with open(target, "w") as fh:
+            fh.write(raw)
+        return path
+
+    def run_router(self, args, stdin="", data_dir=None, env=None):
+        full = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "AYUNA_CLAUDEV"))}
+        full.update({"CLAUDE_CONFIG_DIR": self.config, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})})
+        if data_dir:
+            full["CLAUDE_PLUGIN_DATA"] = data_dir
+        done = subprocess.run([sys.executable, ROUTER, *args], input=stdin, env=full, cwd=self.outside,
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return done.stdout
+
+    def hook(self, tool, tool_input, data_dir=None, env=None, **extra):
+        """Runs enforced unless a data_dir says otherwise."""
+        payload = {"hook_event_name": "PreToolUse", "cwd": self.project, "tool_name": tool,
+                   "tool_input": tool_input, **extra}
+        out = self.run_router(["hook"], json.dumps(payload), data_dir or self.enforced, env)
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    def check_all(self, cases, expected, **kwargs):
+        """cases: (tool, tool_input); expected: a substring of the deny reason, or None for silence."""
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda case: self.hook(*case, **kwargs), cases))
+        for case, result in zip(cases, results):
+            with self.subTest(case=case):
+                if expected is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result["permissionDecision"], "deny")
+                    self.assertIn(expected, result["permissionDecisionReason"])
+                    self.assertIn("ayuna-claudev:", result["permissionDecisionReason"])
+                    self.assertTrue(result["permissionDecisionReason"].endswith(router.WAY_OUT))
+
+    def bash(self, commands):
+        return [("Bash", {"command": c}) for c in commands]
+
+    def test_bash(self):
+        self.check_all(self.bash(SEARCH_DENIED), "Broad search")
+        self.check_all(self.bash(INPLACE_DENIED), "In-place")
+        self.check_all(self.bash(ALLOWED), None)
+
+    def test_file_tools(self):
+        inside = os.path.join(self.project, "new.py")
+        self.check_all([("Edit", {"file_path": inside}), ("Write", {"file_path": "rel.py"}),
+                        ("MultiEdit", {"file_path": inside}), ("NotebookEdit", {"notebook_path": inside}),
+                        ("Write", {}), ("Write", {"file_path": os.path.join(self.outside, "..", "project", "a")})],
+                       "blocked")
+        self.check_all([("Write", {"file_path": os.path.join(self.outside, "plan.md")}),
+                        ("Write", {"file_path": os.path.join(self.config, "plans", "p.md")}),
+                        ("Write", {"file_path": os.path.join(self.project, "link", "x")}),
+                        ("Edit", {"file_path": "../outside/x"}), ("Read", {"file_path": inside})], None)
+
+    def test_project_and_config_dirs(self):
+        target = {"file_path": os.path.join(self.project, "a.py")}
+        in_sub = {"cwd": os.path.join(self.project, "sub")}
+        self.assertIsNotNone(self.hook("Write", target, env={"CLAUDE_PROJECT_DIR": self.project}, **in_sub))
+        self.assertIsNone(self.hook("Write", target, env={"CLAUDE_CONFIG_DIR": self.project}))
+
+    def test_grep_glob(self):
+        self.check_all([("Grep", {"pattern": "x"}), ("Grep", {"pattern": "x", "path": "sub"}),
+                        ("Grep", {"pattern": "x", "path": "missing"}), ("Glob", {"pattern": "**/*.py"}),
+                        ("Glob", {"pattern": "a?"}), ("Glob", {"pattern": "[ab]"})], "Broad search")
+        self.check_all([("Grep", {"pattern": "x", "path": "f.txt"}), ("Glob", {"pattern": "f.txt"})], None)
+
+    def test_subagents_and_agent_sessions(self):
+        calls = self.bash(["find ."]) + [("Write", {"file_path": "a"}), ("Grep", {})]
+        self.check_all(calls, None, agent_id="a1", agent_type="ayuna-claudev:medium-builder")
+        self.check_all(calls, None, agent_type="general-purpose")
+        self.check_all(calls[:2], "blocked", agent_id="", agent_type="")
+        data = self.data_dir("budget")
+        for extra in ({"agent_id": "a1", "agent_type": "general-purpose"}, {"agent_type": "x"}):
+            call = {"subagent_type": "ayuna-claudev:heavy-architect"}
+            self.assertEqual(self.hook("Agent", call, data, **extra)["updatedInput"]["model"], "sonnet")
+
+    def test_plan_mode(self):
+        edits = [(tool, {"file_path": "a"}) for tool in sorted(router.EDIT_TOOLS)]
+        self.check_all(edits, None, permission_mode="plan")
+        self.check_all(edits, "blocked", permission_mode="acceptEdits")
+        self.check_all(self.bash(["find ."]) + [("Grep", {})], "Broad search", permission_mode="plan")
+        self.check_all(self.bash(["sed -i s/a/b/ f.txt"]), "In-place", permission_mode="plan")
+
+    def test_search_reason_mentions_shell_commands(self):
+        self.check_all(self.bash(["find . -name x -delete"]), "goes to `ayuna-claudev:medium-builder`")
+
+    def test_env_overrides(self):
+        data = self.data_dir("budget", "enforced")
+        advisory = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "ADVISORY", "AYUNA_CLAUDEV_ROUTING_MODE": "Quality"}
+        self.assertIsNone(self.hook("Bash", {"command": "find ."}, data, env=advisory))
+        call = {"subagent_type": "ayuna-claudev:fast-scout"}
+        self.assertEqual(self.hook("Agent", call, data, env=advisory)["updatedInput"]["model"], "sonnet")
+        bad = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "nope", "AYUNA_CLAUDEV_ROUTING_MODE": ""}
+        self.assertIsNotNone(self.hook("Bash", {"command": "find ."}, data, env=bad))
+        self.assertIsNone(self.hook("Agent", call, data, env=bad))
+        off = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "off"}
+        self.assertIsNone(self.hook("Bash", {"command": "find ."}, data, env=off))
+        enforced = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "enforced"}
+        self.assertIsNotNone(self.hook("Bash", {"command": "find ."}, self.data_dir(enforcement="off"),
+                                       env=enforced))
+        out = self.run_router(["set", data, self.project, "status"], env=advisory)
+        self.assertIn("mode: quality, enforcement: advisory", out)
+        self.assertIn("AYUNA_CLAUDEV_ROUTING_MODE=quality overrides the saved mode (budget).", out)
+        self.assertIn("AYUNA_CLAUDEV_ROUTING_ENFORCEMENT=advisory overrides the saved enforcement (enforced).", out)
+        self.assertIn("## Model Routing Protocol (mode: quality)", out)
+        self.run_router(["set", data, self.project, "normal"], env=advisory)
+        with open(state_path(data, self.project)) as fh:
+            self.assertEqual(json.load(fh), self.document("normal", "enforced"))
+        self.assertNotIn("overrides", self.run_router(["set", data, self.project], env=bad))
+
+    def test_session_start_off_and_agent(self):
+        off, on = self.data_dir(enforcement="off"), self.data_dir()
+        for source in ("startup", "clear", "resume", "compact"):
+            with self.subTest(source=source):
+                event = {"hook_event_name": "SessionStart", "source": source, "cwd": self.project}
+                out = self.run_router(["hook"], json.dumps(event), off)
+                if source in ("resume", "compact"):
+                    self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], router.OFF)
+                else:
+                    self.assertEqual(out, "")
+                if source in ("resume", "compact"):
+                    unset = tempfile.mkdtemp(dir=self.tmp.name)  # nothing saved, no override: say nothing
+                    env = {"AYUNA_CLAUDEV_ROUTING_ENFORCEMENT": "off"}
+                    self.assertIn("Model Routing Protocol", self.run_router(["hook"], json.dumps(event), unset))
+                    self.assertIn("Routing is off", self.run_router(["hook"], json.dumps(event), unset, env))
+                for data in (on, off):
+                    agent = json.dumps(dict(event, agent_type="x"))
+                    self.assertEqual(self.run_router(["hook"], agent, data), "")
+
+    def test_wiring(self):
+        def read(*parts):
+            with open(os.path.join(PLUGIN, *parts)) as fh:
+                return fh.read()
+
+        hooks = json.loads(read("hooks", "hooks.json"))["hooks"]
+        matched = set(hooks["PreToolUse"][0]["matcher"].split("|"))
+        self.assertLessEqual({"Agent", "Task", "Grep", "Glob", "Bash", *router.EDIT_TOOLS}, matched)
+        for event in ("SessionStart", "PreToolUse"):
+            self.assertEqual(len(hooks[event]), 1)
+            self.assertEqual(hooks[event][0]["hooks"][0]["args"], ["${CLAUDE_PLUGIN_ROOT}/scripts/router.py", "hook"])
+        self.assertNotIn("matcher", hooks["SessionStart"][0])
+
+        skill = read("skills", "routing", "SKILL.md").split("---")[1].strip().splitlines()
+        self.assertIn("disable-model-invocation: true", skill)
+        self.assertIn('set "${CLAUDE_PLUGIN_DATA}" "${CLAUDE_PROJECT_DIR}" $ARGUMENTS', read("skills", "routing", "SKILL.md"))
+        # Off by default for installs, set on the marketplace entry: in plugin.json it would also disable --plugin-dir.
+        plugins = json.loads(read("..", "..", ".claude-plugin", "marketplace.json"))["plugins"]
+        entry = next(p for p in plugins if p["name"] == "ayuna-claudev")
+        self.assertIs(entry["defaultEnabled"], False)
+        self.assertNotIn("defaultEnabled", json.loads(read(".claude-plugin", "plugin.json")))
+        self.assertIn('allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/router.py" set *)', skill)
+
+        def tools(name):
+            return set(re.search(r"^tools: (.+)$", read("agents", name + ".md"), re.M)[1].split(", "))
+
+        self.assertEqual(tools("fast-scout"), {"Read", "Grep", "Glob"})
+        for name in ("medium-builder", "heavy-architect"):
+            self.assertLessEqual({"Read", "Edit", "Write", "NotebookEdit", "Bash"}, tools(name))
+
+    def test_rewrites(self):
+        tiers = ["ayuna-claudev:fast-scout", "ayuna-claudev:medium-builder", "ayuna-claudev:heavy-architect",
+                 "Explore", "general-purpose", "fast-scout"]
+        expected = {
+            "normal": [None, None, None, ("haiku", None), None, None],
+            "budget": [None, ("haiku", "high"), ("sonnet", "high"), ("haiku", None), None, None],
+            "quality": [("sonnet", "low"), ("opus", "medium"), ("opus", "xhigh"), None, None, None],
+        }
+        for mode, wanted in expected.items():
+            for enforcement in ("enforced", "advisory"):
+                data = self.data_dir(mode, enforcement)
+                for tool in ("Agent", "Task"):
+                    for kind, want in zip(tiers, wanted):
+                        with self.subTest(mode=mode, enforcement=enforcement, tool=tool, kind=kind):
+                            call = {"subagent_type": kind, "prompt": "p"}
+                            result = self.hook(tool, call, data)
+                            if want is None:
+                                self.assertIsNone(result)
+                                continue
+                            self.assertNotIn("permissionDecision", result)
+                            updated = dict(call, model=want[0], **({"effort": want[1]} if want[1] else {}))
+                            self.assertEqual(result["updatedInput"], updated)
+
+    def test_explicit_choice_respected(self):
+        data = self.data_dir("quality")
+        call = {"subagent_type": "ayuna-claudev:heavy-architect"}
+        self.assertIsNone(self.hook("Agent", dict(call, model="haiku"), data))
+        updated = self.hook("Agent", dict(call, effort="low"), data)["updatedInput"]
+        self.assertEqual((updated["model"], updated["effort"]), ("opus", "low"))
+
+    def test_advisory_and_off(self):
+        calls = self.bash(["find ."]) + [("Write", {"file_path": "a"}), ("Grep", {}), ("Glob", {"pattern": "*"})]
+        self.check_all(calls, None, data_dir=self.data_dir(enforcement="advisory"))
+        off = self.data_dir("budget", "off")
+        self.check_all(calls + [("Agent", {"subagent_type": "Explore"})], None, data_dir=off)
+        start = json.dumps({"hook_event_name": "SessionStart", "cwd": self.project})
+        self.assertEqual(self.run_router(["hook"], start, off), "")
+
+    def test_malformed_input(self):
+        for stdin in ("", "{", "[]", "null", '"x"', '{"hook_event_name":"PreToolUse","tool_name":"Bash",'
+                      '"tool_input":"find ."}', '{"hook_event_name":"PreToolUse","tool_name":"Bash",'
+                      '"tool_input":{"command":5}}'):
+            with self.subTest(stdin=stdin):
+                self.assertEqual(self.run_router(["hook"], stdin, self.enforced), "")
+
+    def session(self, data_dir, project=None):
+        event = {"hook_event_name": "SessionStart", "cwd": project or self.project}
+        out = self.run_router(["hook"], json.dumps(event), data_dir)
+        result = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "SessionStart")
+        return result["additionalContext"]
+
+    def test_protocol(self):
+        for mode in router.CHOICES["mode"]:
+            for enforcement in ("enforced", "advisory"):
+                text = self.session(self.data_dir(mode, enforcement))
+                with self.subTest(mode=mode, enforcement=enforcement):
+                    self.assertLessEqual(len(text.split()), 280)
+                    self.assertIn("it takes precedence over general guidance", text)
+                    self.assertIn("do not poll or sleep", text)
+                    self.assertEqual("small one-file edits" in text, enforcement == "advisory")
+                    for tier in router.BASE:
+                        model, effort = router.OVERRIDES[mode].get(tier, router.BASE[tier])
+                        self.assertIn(f"`ayuna-claudev:{tier}` ({model}, {effort} effort)", text)
+                    self.assertEqual("hook blocks" in text, enforcement == "enforced")
+                    self.assertEqual(router.WAY_OUT in text, enforcement == "enforced")
+                    self.assertEqual("explicitly on each Agent call" in text, mode != "normal")
+                    self.assertEqual("pass model haiku" in text, mode != "quality")
+                    self.assertEqual("lowest plausible" in text, mode == "budget")
+                    self.assertEqual("higher tier" in text, mode == "quality")
+
+    def test_base_matches_frontmatter(self):
+        for tier, (model, effort) in router.BASE.items():
+            with open(os.path.join(PLUGIN, "agents", tier + ".md")) as fh:
+                text = fh.read()
+            self.assertEqual(re.findall(r"^(?:model|effort): (\w+)$", text, re.M), [model, effort])
+
+    def test_bad_state_gives_defaults(self):
+        for raw in ("", "{", "[]", '{"routing":{"mode":"turbo","enforcement":5}}', '{"routing":{"mode":["x"]}}',
+                    '{"enforcement":"enforced"}'):
+            with self.subTest(raw=raw):
+                text = self.session(self.data_dir(raw=raw))
+                self.assertIn("mode: normal", text)
+                self.assertNotIn("hook blocks", text)
+                self.assertIsNone(self.hook("Write", {"file_path": "a"}, self.data_dir(raw=raw)))
+        self.assertIn("mode: normal", self.session(None))
+
+    def test_set_and_status(self):
+        data = os.path.join(self.tmp.name, "new", "data")
+        target = state_path(data, self.project)
+
+        def run(*words):
+            return self.run_router(["set", data, self.project, *words])
+
+        def state():
+            with open(target) as fh:
+                return json.load(fh)
+
+        self.assertIn(f"mode: normal, enforcement: advisory (project: {self.project})", run())
+        self.assertFalse(os.path.exists(data))
+        out = run("BUDGET", "Advisory")
+        self.assertIn("mode: budget, enforcement: advisory", out)
+        self.assertIn("## Model Routing Protocol (mode: budget)", out)
+        self.assertEqual(state(), self.document("budget", "advisory"))
+        self.assertEqual(os.listdir(os.path.dirname(target)), [os.path.basename(target)])
+        out = run("quality", "turbo")
+        self.assertIn("Unknown word: turbo", out)
+        self.assertIn("normal budget quality advisory enforced off status", out)
+        self.assertEqual(state()["routing"]["mode"], "budget")
+        self.assertIn("mode: budget", run("status"))
+        self.assertIn("Routing is off: ignore", run("off"))
+        self.assertEqual(state(), self.document("budget", "off"))
+        for broken in (target, ""):
+            out = self.run_router(["set", broken, self.project, "normal"])
+            self.assertIn("Could not save", out)
+        self.assertEqual(os.listdir(self.outside), [])
+
+    def test_newer_settings_survive(self):
+        newer = {"version": 7, "budget_cap": [1], "routing": {"mode": "turbo", "enforcement": "enforced", "tier": "x"}}
+        data = self.data_dir(raw=json.dumps(newer))
+        out = self.run_router(["set", data, self.project, "status"])
+        self.assertIn("mode: normal, enforcement: enforced", out)
+        for words, routing in ((("advisory",), dict(newer["routing"], enforcement="advisory")),
+                               (("budget",), dict(newer["routing"], enforcement="advisory", mode="budget"))):
+            self.run_router(["set", data, self.project, *words])
+            with open(state_path(data, self.project)) as fh:
+                self.assertEqual(json.load(fh), dict(newer, project=self.project, routing=routing))
+
+    def test_unusable_documents_are_replaced(self):
+        for raw in ("[]", "5", '{"routing": []}', '{"routing": "off", "version": "9"}', "{"):
+            with self.subTest(raw=raw):
+                data = self.data_dir(raw=raw)
+                self.assertIn("mode: normal, enforcement: advisory",
+                              self.run_router(["set", data, self.project, "status"]))
+                self.run_router(["set", data, self.project, "quality"])
+                with open(state_path(data, self.project)) as fh:
+                    self.assertEqual(json.load(fh), self.document("quality", "advisory"))
+
+    def test_home_repository(self):
+        root = os.path.realpath(tempfile.mkdtemp(dir=self.tmp.name))
+        home = os.path.join(root, "home")
+        notes, repo = os.path.join(home, "notes"), os.path.join(home, "repo")
+        for path in (os.path.join(home, ".git"), notes, os.path.join(repo, ".git"), os.path.join(repo, "src")):
+            os.makedirs(path)
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            for path, key in ((home, home), (notes, notes), (os.path.join(repo, "src"), repo)):
+                self.assertEqual(router.project_key(path), key)
+            os.rename(os.path.join(home, ".git"), os.path.join(root, ".git"))  # a repository above home
+            for path, key in ((root, root), (home, home), (notes, notes)):
+                self.assertEqual(router.project_key(path), key)
+
+    def document(self, mode, enforcement):
+        return {"version": 1, "project": self.project, "routing": {"mode": mode, "enforcement": enforcement}}
+
+    def repo_layout(self):
+        """A repo with a subfolder, a linked worktree and a submodule, plus a plain directory."""
+        root = os.path.realpath(tempfile.mkdtemp(dir=self.tmp.name))
+        main, tree, plain = (os.path.join(root, n) for n in ("main", "tree", "plain"))
+        sub, module = os.path.join(main, "src", "deep"), os.path.join(main, "module")
+        for path in (os.path.join(main, ".git", "worktrees", "tree"), sub, module, tree, plain):
+            os.makedirs(path)
+        for path, link in ((tree, os.path.join(main, ".git", "worktrees", "tree")), (module, "../.git/modules/module")):
+            with open(os.path.join(path, ".git"), "w") as fh:
+                fh.write(f"gitdir: {link}\n")
+        os.symlink(sub, os.path.join(root, "alias"))
+        return main, sub, tree, module, plain, os.path.join(root, "alias")
+
+    def test_project_key(self):
+        main, sub, tree, module, plain, alias = self.repo_layout()
+        for path, key in ((main, main), (sub, main), (tree, main), (alias, main), (module, module), (plain, plain)):
+            with self.subTest(path=path):
+                self.assertEqual(router.project_key(path), key)
+
+    def test_settings_are_per_project(self):
+        main, sub, tree, module, plain, _ = self.repo_layout()
+        data = tempfile.mkdtemp(dir=self.tmp.name)
+        self.run_router(["set", data, sub, "budget", "enforced"])
+        self.run_router(["set", data, plain, "quality"])
+        for path, mode, enforced in ((main, "budget", True), (tree, "budget", True), (plain, "quality", False),
+                                     (module, "normal", False)):
+            with self.subTest(path=path):
+                text = self.session(data, path)
+                self.assertIn(f"mode: {mode}", text)
+                self.assertEqual("hook blocks" in text, enforced)
+        # CLAUDE_PROJECT_DIR decides, wherever the session's cwd has moved to.
+        event = json.dumps({"hook_event_name": "SessionStart", "cwd": plain})
+        out = self.run_router(["hook"], event, data, {"CLAUDE_PROJECT_DIR": sub})
+        self.assertIn("mode: budget", out)
+
+    def test_old_global_state_is_ignored(self):
+        data = tempfile.mkdtemp(dir=self.tmp.name)
+        with open(os.path.join(data, "state.json"), "w") as fh:
+            fh.write('{"routing": {"mode": "quality"}}')
+        self.assertIn("mode: normal", self.session(data))
+
+
+if __name__ == "__main__":
+    unittest.main()
